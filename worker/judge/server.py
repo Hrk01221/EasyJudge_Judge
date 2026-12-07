@@ -42,7 +42,10 @@ app.include_router(ws.router)
 @app.get("/health", tags=["meta"])
 def health():
     group = next(g for g in redis_client.xinfo_groups(jobs.STREAM) if g["name"] == jobs.GROUP)
+    # Each running worker refreshes a key that expires after a few seconds.
+    workers = sorted(k.split(":")[-1] for k in redis_client.scan_iter(f"{jobs.HEARTBEAT}:*"))
     return {"status": "ok",
             "waiting": group.get("lag"),        # queued, not yet picked up (Redis 7+)
             "in_progress": group["pending"],    # picked up by a worker, not finished
-            "workers": group["consumers"]}
+            "workers": len(workers),
+            "worker_names": workers}

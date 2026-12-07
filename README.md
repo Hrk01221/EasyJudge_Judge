@@ -228,6 +228,20 @@ Expected, in order: **AC, AC, WA, TLE, MLE, RE, RE, OLE, CE**.
 
 ## 6. Run the judge
 
+### Quick start: one command
+
+```bash
+cd ~/oj/worker
+./dev.sh          # databases (if stopped) + migrations + API + 1 worker
+./dev.sh 2        # same, with 2 workers
+```
+
+Logs from the API and each worker appear in that terminal, tagged by colour.
+**Ctrl+C** stops the API and workers; workers finish the current submission
+first. Use a second terminal for `submit.py`.
+
+### Or step by step, in separate terminals
+
 Open three terminals. Run `cd ~/oj/worker && source .venv/bin/activate` in each.
 
 **Terminal 1: API**

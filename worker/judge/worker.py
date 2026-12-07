@@ -173,6 +173,7 @@ def main() -> None:
     last_reclaim = 0.0
     while not stopping:
         try:
+            jobs.heartbeat(r, consumer)        # shows up in /health while running
             if time.monotonic() - last_reclaim > 30:
                 reclaim(r, consumer, factory)
                 last_reclaim = time.monotonic()
@@ -180,6 +181,10 @@ def main() -> None:
         except redis.ConnectionError:
             log.error("lost connection to Redis, retrying in 3 s")
             time.sleep(3)
+    try:
+        r.delete(f"{jobs.HEARTBEAT}:{consumer}")
+    except redis.RedisError:
+        pass
     log.info("%s stopped", consumer)
 
 

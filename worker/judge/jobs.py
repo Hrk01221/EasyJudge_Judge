@@ -13,6 +13,12 @@ from . import config
 
 STREAM = "judge:submissions"
 GROUP = "workers"
+HEARTBEAT = "judge:alive"           # judge:alive:<worker name>, expires if not refreshed
+HEARTBEAT_TTL_S = 10
+
+
+def heartbeat(r: redis.Redis, consumer: str) -> None:
+    r.set(f"{HEARTBEAT}:{consumer}", 1, ex=HEARTBEAT_TTL_S)
 
 
 def connect() -> redis.Redis:
