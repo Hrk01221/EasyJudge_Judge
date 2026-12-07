@@ -21,12 +21,12 @@ from functools import partial
 
 import redis
 
-from . import config, jobs
+from . import config, events, jobs
 from .db import DONE, QUEUED, RUNNING, Session, Submission
 from .languages import LANGUAGES
-from .problems import ProblemNotFound, load_problem
 from .runner import judge
 from .sandbox import IsolateSandbox, LocalSandbox
+from .testsets import tests_dir
 
 log = logging.getLogger("judge.worker")
 
@@ -60,34 +60,43 @@ def handle(r: redis.Redis, msg_id: str, submission_id: int, consumer: str, facto
             finish(sub, "IE", compile_output=f"gave up after {sub.attempts} attempts")
             s.commit()
             r.xack(jobs.STREAM, jobs.GROUP, msg_id)
+            publish_final(r, sub)
             log.error("submission %s: too many attempts, marked IE", sub.id)
             return
 
+        problem = sub.problem
         sub.status = RUNNING
         sub.attempts += 1
+        sub.testset_hash = problem.testset_hash
         s.commit()
+        events.publish(r, sub.user_id, {"type": "submission.update", "id": sub.id,
+                                        "status": RUNNING, "test": None})
         log.info("submission %s: judging %s/%s (attempt %s)",
-                 sub.id, sub.problem, sub.language, sub.attempts)
+                 sub.id, problem.slug, sub.language, sub.attempts)
 
-        def still_alive(_test) -> None:
+        def on_test_done(t) -> None:
             # Re-claiming our own message resets its idle timer, so other
             # workers don't think we died during a long run of tests.
             r.xclaim(jobs.STREAM, jobs.GROUP, consumer, 0, [msg_id], justid=True)
+            events.publish(r, sub.user_id, {"type": "submission.update", "id": sub.id,
+                                            "status": RUNNING, "test": t.index,
+                                            "test_verdict": t.verdict})
 
         try:
-            cfg = load_problem(sub.problem)
+            if not problem.testset_hash or not tests_dir(problem.testset_hash).is_dir():
+                raise FileNotFoundError(f"tests for '{problem.slug}' are missing on this machine")
             res = judge(
                 source=sub.source.encode(),
                 lang=LANGUAGES[sub.language],
-                tests_dir=cfg["tests_dir"],
-                time_limit_s=cfg["time_limit_ms"] / 1000,
-                memory_limit_kb=cfg["memory_limit_mb"] * 1024,
+                tests_dir=tests_dir(problem.testset_hash),
+                time_limit_s=problem.time_limit_ms / 1000,
+                memory_limit_kb=problem.memory_limit_mb * 1024,
                 sandbox_factory=factory,
-                checker=cfg.get("checker", "token"),
-                on_progress=still_alive,
+                checker=problem.checker,
+                on_progress=on_test_done,
             )
-        except ProblemNotFound:
-            finish(sub, "IE", compile_output=f"problem '{sub.problem}' no longer exists")
+        except FileNotFoundError as e:
+            finish(sub, "IE", compile_output=str(e))
         except Exception:
             # Sandbox or system failure: put it back and let it be retried
             # (by reclaim(), after RECLAIM_IDLE_MS). Don't ACK.
@@ -107,7 +116,14 @@ def handle(r: redis.Redis, msg_id: str, submission_id: int, consumer: str, facto
             )
         s.commit()
         r.xack(jobs.STREAM, jobs.GROUP, msg_id)
+        publish_final(r, sub)
         log.info("submission %s: %s (%s ms, %s KB)", sub.id, sub.verdict, sub.time_ms, sub.memory_kb)
+
+
+def publish_final(r: redis.Redis, sub: Submission) -> None:
+    events.publish(r, sub.user_id, {"type": "submission.final", "id": sub.id, "status": DONE,
+                                    "verdict": sub.verdict, "time_ms": sub.time_ms,
+                                    "memory_kb": sub.memory_kb})
 
 
 def reclaim(r: redis.Redis, consumer: str, factory, min_idle_ms: int = config.RECLAIM_IDLE_MS) -> int:

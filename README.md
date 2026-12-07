@@ -6,13 +6,16 @@ against hidden tests and returns a verdict (AC, WA, TLE, MLE, RE, OLE, CE).
 ```
 client ──POST /submissions──▶ FastAPI ──row──▶ PostgreSQL
                                  └──id──▶ Redis stream ──▶ worker(s) ──▶ isolate sandbox
+client ◀──── /ws live events ─── FastAPI ◀── Redis pub/sub ◀── progress, verdict
 client ◀─GET /submissions/{id}── FastAPI ◀──── verdict saved by the worker
 ```
 
-- **API** (FastAPI) stores submissions and never runs user code.
+- **API** (FastAPI): accounts and login, problems, submissions. It never runs user code.
 - **Workers** take jobs from a Redis stream, compile and run the code inside
-  [isolate](https://github.com/ioi/isolate) (the IOI contest sandbox), and save the verdict.
+  [isolate](https://github.com/ioi/isolate) (the IOI contest sandbox), save the
+  verdict, and stream progress ("test 3 passed") to the user's browser over a WebSocket.
 - If a worker crashes mid-judge, another worker picks the job up after 60 s.
+- Admins create problems and upload test zips through the API.
 
 This guide takes a fresh Linux machine to a running judge in about 20 minutes.
 Commands are for **Ubuntu 22.04+ / Debian 12+**. Other distributions work too;
@@ -179,9 +182,6 @@ cd ~/oj/worker
 python3 -m venv .venv            # private Python environment for this project
 source .venv/bin/activate        # prompt now starts with (.venv)
 pip install -r requirements.txt
-
-python3 -m judge.db              # creates the tables
-python3 -m pytest -q tests       # expect: 18 passed
 ```
 
 **Every new terminal** needs this before running project commands:
@@ -190,7 +190,30 @@ python3 -m pytest -q tests       # expect: 18 passed
 cd ~/oj/worker && source .venv/bin/activate
 ```
 
-### 5.1 Check the sandbox catches every verdict
+### 5.1 Settings file
+
+```bash
+cp .env.example .env
+python3 -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Open `.env` and replace `change-me` after `OJ_SECRET_KEY=` with the random
+string you just printed. The key signs login tokens: anyone who knows it can log
+in as anyone. Never commit `.env` (it is in `.gitignore`).
+
+### 5.2 Create the tables, an admin and the sample problem
+
+```bash
+alembic upgrade head                                          # creates/updates the tables
+python3 -m judge.manage create-admin admin you@example.com    # asks for a password
+python3 -m judge.manage import-problem ../problems/aplusb --public
+python3 -m pytest -q tests                                    # expect: 37 passed
+```
+
+`alembic upgrade head` is also how you apply schema changes after pulling new
+code. Run it again whenever the `migrations/versions/` folder changes.
+
+### 5.3 Check the sandbox catches every verdict
 
 ```bash
 for f in ac.cpp ac.py wa.cpp tle.cpp mle.cpp re.cpp re.py ole.cpp ce.cpp; do
@@ -223,9 +246,11 @@ Each worker judges one submission at a time. To judge more in parallel, start
 more workers, each with its own `--box-id` (1, 2, …). Use at most one per CPU
 core.
 
-**Terminal 3: submit something**
+**Terminal 3: log in and submit**
 
 ```bash
+python3 submit.py register alice alice@example.com    # once: create a normal account
+python3 submit.py login alice                          # saves a token for 24 h
 python3 submit.py ../problems/aplusb/solutions/ac.cpp aplusb
 ```
 
@@ -238,11 +263,12 @@ submission #1 DONE
 verdict: AC  time 2 ms  memory 3.9 MB
 ```
 
+Normal users may submit once every 5 s (`OJ_SUBMIT_COOLDOWN_S`); admins are exempt.
+
 ### In the browser
 
-- http://localhost:8000/docs: interactive API. Open `POST /submissions`,
-  click **Try it out**, paste code, click **Execute**, then fetch the result
-  with `GET /submissions/{id}`.
+- http://localhost:8000/docs: interactive API. Click **Authorize** (top right),
+  enter your handle and password, then try any endpoint with **Try it out**.
 - http://localhost:8000/health: how many jobs are waiting or in progress, and
   how many workers are connected.
 
@@ -250,15 +276,55 @@ On WSL, these `localhost` links work from your Windows browser.
 
 ### API summary
 
-| Method | Path | Does |
-| --- | --- | --- |
-| POST | `/submissions` | Queue `{problem, language, source}`. Returns 202 + id immediately |
-| GET | `/submissions/{id}` | Status (`QUEUED` → `RUNNING` → `DONE`), verdict, per-test results, source |
-| GET | `/submissions?problem=&limit=` | Latest submissions, newest first |
-| GET | `/problems` | Available problems and their limits |
-| GET | `/health` | Queue and worker stats |
+| Method | Path | Who | Does |
+| --- | --- | --- | --- |
+| POST | `/auth/register` | anyone | `{handle, email, password}` → account |
+| POST | `/auth/login` | anyone | Form `username` (handle or email), `password` → `{access_token}` |
+| GET | `/auth/me` | logged in | Your account |
+| GET | `/problems` | anyone | Public problems (admins also see hidden ones) |
+| GET | `/problems/{slug}` | anyone | Statement (Markdown), limits, sample tests |
+| PUT | `/problems/{slug}` | admin | Create or update `{title, statement_md, time_limit_ms, memory_limit_mb, checker, sample_count, is_public}` |
+| POST | `/problems/{slug}/tests` | admin | Upload a zip of `1.in, 1.ans, 2.in, …`; replaces the tests |
+| POST | `/submissions` | logged in | Queue `{problem, language, source}` → 202 + id immediately |
+| GET | `/submissions/{id}` | anyone | Status, verdict, per-test results. Source and compiler output only for the author and admins |
+| GET | `/submissions?problem=&user=&before=&limit=` | anyone | Newest first. Page with `before=<last id>` |
+| WS | `/ws?token=<access_token>` | logged in | Live events for your own submissions |
+| GET | `/health` | anyone | Queue and worker stats |
+
+Send the token as `Authorization: Bearer <access_token>`. Tokens last 24 h
+(`OJ_TOKEN_TTL_HOURS`).
 
 Languages: `cpp` (g++ -O2 -std=c++20) and `py` (Python 3).
+
+**What others can see.** A submission's source and compiler output are
+visible only to its author and admins. Checker messages such as
+*"expected '42', found '41'"* are shown only for sample tests, because for
+hidden tests they would reveal the answers. Admins see all of them.
+
+### Live updates (WebSocket)
+
+Connect to `ws://localhost:8000/ws?token=<access_token>`. Browsers can't send
+headers on WebSockets, so the token goes in the URL. You receive events for
+your own submissions only:
+
+```json
+{"type": "submission.update", "id": 12, "status": "RUNNING", "test": null}
+{"type": "submission.update", "id": 12, "status": "RUNNING", "test": 3, "test_verdict": "AC"}
+{"type": "submission.final",  "id": 12, "status": "DONE", "verdict": "WA", "time_ms": 15, "memory_kb": 3900}
+```
+
+Events are best-effort. If the connection drops, fetch `GET /submissions/{id}`
+for the final state.
+
+### Calling the API from a frontend
+
+The API allows browser requests from `http://localhost:5173` (Vite's dev
+server). Add other origins to `OJ_CORS_ORIGINS` in `.env`, comma-separated.
+Generate TypeScript types for the frontend from the live schema:
+
+```bash
+npx openapi-typescript http://localhost:8000/openapi.json -o src/api/schema.d.ts
+```
 
 Stop a worker with **Ctrl+C**. It finishes the current submission first.
 Anything submitted while no worker runs stays `QUEUED` and is judged once a
@@ -323,15 +389,18 @@ cgroup mode. On a judge server, disable swap (`sudo swapoff -a`).
 
 ## 8. Adding problems
 
-Problems are folders under `problems/`. The folder name is the problem's id
-(lowercase letters, digits, `-`, `_`).
+The judge reads problems from the database. Their tests are stored under
+`data/tests/<hash>/`. There are two ways to add one.
+
+### From a folder (easiest)
 
 ```
 problems/
-└── my-problem/
+└── my-problem/              # folder name = the problem's id (slug)
     ├── problem.json
+    ├── statement.md         # optional: Markdown, $...$ for math
     └── tests/
-        ├── 1.in   1.ans
+        ├── 1.in   1.ans     # tests 1..sample_count are shown as samples
         ├── 2.in   2.ans
         └── ...
 ```
@@ -343,19 +412,42 @@ problems/
   "title": "My Problem",
   "time_limit_ms": 2000,
   "memory_limit_mb": 256,
-  "checker": "token"
+  "checker": "token",
+  "sample_count": 1
 }
 ```
+
+```bash
+python3 -m judge.manage import-problem ../problems/my-problem --public
+```
+
+Running it again updates the problem and its tests. Leave out `--public` to
+keep it hidden while you prepare it; hidden problems are visible only to admins.
+
+### Through the API (admin)
+
+1. `PUT /problems/my-problem` with the JSON fields above, plus
+   `statement_md` and `is_public`.
+2. `POST /problems/my-problem/tests` with a zip of `1.in, 1.ans, 2.in, 2.ans, …`.
+   The files can sit at the top of the zip or inside one folder.
+
+Both steps work from http://localhost:8000/docs after **Authorize**.
+
+### Rules
 
 | `checker` | Accepts when |
 | --- | --- |
 | `token` (default) | Output tokens equal the answer's tokens. Spacing and line endings are ignored |
 | `float` | Numbers match within 1e-6 absolute or relative error |
 
-Tests run in numeric order and judging stops at the first failure.
-New problems are picked up immediately; no restart needed.
+- Tests must be numbered 1..N with no gaps, and every test needs both `.in` and `.ans`.
+- Tests run in order, and judging stops at the first failure.
+- Uploading new tests never disturbs a judge in progress: each version of the
+  tests gets its own folder (named by its content hash), and each submission
+  records which version it was judged on.
+- Zip limits: 50 MB upload, 256 MB unpacked.
 
-Test a problem from the command line, without the API:
+Test a solution against a folder without the API:
 
 ```bash
 python3 -m judge.cli run path/to/solution.cpp ../problems/my-problem --sandbox isolate-nocg
@@ -365,17 +457,43 @@ python3 -m judge.cli run path/to/solution.cpp ../problems/my-problem --sandbox i
 
 ## 9. Configuration
 
-Set these as environment variables before starting the API or workers.
+Put settings in `worker/.env` (see `.env.example`). Real environment variables
+override the file.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
+| `OJ_SECRET_KEY` | insecure dev key, with a warning | Signs login tokens. **Set it** |
 | `OJ_DATABASE_URL` | `postgresql+psycopg://oj:oj@localhost/oj` | PostgreSQL connection |
 | `OJ_REDIS_URL` | `redis://localhost:6379/0` | Redis connection |
 | `OJ_SANDBOX` | `isolate-nocg` | `isolate` (cgroups), `isolate-nocg`, or `local` |
-| `OJ_PROBLEMS_DIR` | `../problems` | Where problem folders live |
+| `OJ_DATA_DIR` | `oj/data` | Uploaded test data |
+| `OJ_CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Frontend origins allowed to call the API |
+| `OJ_SUBMIT_COOLDOWN_S` | `5` | Seconds between submissions per user (admins exempt) |
+| `OJ_TOKEN_TTL_HOURS` | `24` | How long a login lasts |
 
 `local` runs code with **no isolation at all**. It exists only for running the
 tests on machines without isolate. Never use it for code you didn't write.
+
+### Admin commands
+
+```bash
+python3 -m judge.manage create-admin HANDLE EMAIL     # new admin account
+python3 -m judge.manage set-role HANDLE admin         # promote an existing user (or: user)
+python3 -m judge.manage import-problem FOLDER [--public]
+```
+
+### Changing the database schema
+
+Edit the models in `judge/db.py`, then:
+
+```bash
+alembic revision --autogenerate -m "add contests table"   # writes migrations/versions/xxxx.py
+alembic upgrade head                                       # applies it
+```
+
+Read the generated file before applying it: autogenerate can't detect
+everything (e.g. column renames look like drop + add). Commit it with the
+model change.
 
 ---
 
@@ -384,26 +502,40 @@ tests on machines without isolate. Never use it for code you didn't write.
 ```
 oj/
 ├── README.md
+├── data/                       # uploaded tests (git-ignored)
 ├── problems/
 │   └── aplusb/                 # sample problem
 │       ├── problem.json
 │       ├── tests/              # 1.in/1.ans ... 4.in/4.ans
 │       └── solutions/          # one solution per verdict: ac, wa, tle, mle, re, ole, ce
 └── worker/
+    ├── .env.example            # copy to .env
+    ├── alembic.ini
+    ├── migrations/             # database schema history (Alembic)
     ├── requirements.txt
-    ├── submit.py               # command-line client
+    ├── submit.py               # command-line client (register, login, submit)
     ├── judge/
+    │   ├── server.py           # FastAPI app        (uvicorn judge.server:app)
+    │   ├── api/
+    │   │   ├── auth.py         # register, login, me
+    │   │   ├── problems.py     # problems + test upload
+    │   │   ├── submissions.py  # submit, read verdicts
+    │   │   ├── ws.py           # live updates (/ws)
+    │   │   └── deps.py         # DB session, current user, admin check
+    │   ├── worker.py           # judge worker       (python3 -m judge.worker)
+    │   ├── manage.py           # admin commands     (python3 -m judge.manage)
+    │   ├── db.py               # PostgreSQL models
+    │   ├── security.py         # password hashing, JWT tokens
+    │   ├── jobs.py             # Redis stream queue
+    │   ├── events.py           # Redis pub/sub for live updates
+    │   ├── testsets.py         # test storage + zip validation
+    │   ├── problems.py         # reads problem folders (CLI, import)
+    │   ├── config.py           # settings (.env + environment)
     │   ├── sandbox.py          # isolate wrapper (+ local dev mode)
     │   ├── runner.py           # compile once, run each test in a fresh box, verdicts
     │   ├── checkers.py         # output comparison
     │   ├── languages.py        # compile/run commands per language
-    │   ├── cli.py              # judge one file without the API
-    │   ├── config.py           # settings from environment variables
-    │   ├── db.py               # PostgreSQL models  (python3 -m judge.db)
-    │   ├── jobs.py             # Redis stream queue
-    │   ├── problems.py         # reads problems/ folders
-    │   ├── worker.py           # judge worker       (python3 -m judge.worker)
-    │   └── server.py           # FastAPI app        (uvicorn judge.server:app)
+    │   └── cli.py              # judge one file without the API
     └── tests/                  # pytest suite
 ```
 
@@ -417,11 +549,21 @@ oj/
 | `User isolate not found in /etc/subuid` | Do [step 3.2](#32-create-the-isolate-user-and-its-id-range) |
 | `isolate --init failed (exit 2)` | Run `isolate --box-id=0 --init` by hand. Its message names the cause |
 | `ModuleNotFoundError: No module named 'judge'` | You're not in `~/oj/worker`. `cd` there first |
-| `ModuleNotFoundError: No module named 'fastapi'` (or `sqlalchemy`, `redis`) | Activate the venv: `source .venv/bin/activate` |
+| `ModuleNotFoundError: No module named 'fastapi'` (or `jwt`, `alembic`, ...) | Activate the venv (`source .venv/bin/activate`), then `pip install -r requirements.txt` |
 | `Connection refused` on port 5432 or 6379 | Databases not running. Start them ([step 4.1](#41-start-both-services)). On WSL this is needed after every restart |
 | `password authentication failed for user "oj"` | Redo [step 4.2](#42-create-the-database-user-and-databases), or fix `OJ_DATABASE_URL` |
-| `relation "submissions" does not exist` | `python3 -m judge.db` |
+| `relation "users" does not exist` (or any table) | `alembic upgrade head` |
+| `alembic upgrade head` fails with `relation "submissions" already exists` | Tables were made before migrations existed (early versions). On a dev machine, recreate the database: `sudo -u postgres psql -c "DROP DATABASE oj;" -c "CREATE DATABASE oj OWNER oj;"`, then `alembic upgrade head` |
+| `UserWarning: OJ_SECRET_KEY is not set` | Do [step 5.1](#51-settings-file) |
+| `not logged in` from `submit.py` | `python3 submit.py login HANDLE`. Tokens expire after 24 h |
+| `HTTP 429: wait N s before submitting again` | Submit cooldown. Wait, or set `OJ_SUBMIT_COOLDOWN_S=0` in `.env` for development |
+| `HTTP 409: this problem has no tests yet` | Upload tests, or re-run `import-problem` |
+| `HTTP 404: unknown problem` but it exists | It's hidden. Make it public (`--public` or `is_public: true`), or use an admin account |
 | Submission stays `QUEUED` forever | No worker running. Start `python3 -m judge.worker --box-id 0` |
+| Verdict `IE`: "tests for ... are missing on this machine" | The worker can't see `OJ_DATA_DIR`. API and workers must use the same data folder |
+| Browser console: *blocked by CORS policy* | Add the frontend's origin (e.g. `http://localhost:3000`) to `OJ_CORS_ORIGINS` and restart uvicorn |
+| WebSocket rejected with HTTP 403 | Token missing or expired: log in again and pass `?token=` |
+| WebSocket fails with *Unsupported upgrade request* | Uvicorn was installed without `[standard]`: `pip install -r requirements.txt` |
 | `address already in use` on port 8000 | Another uvicorn is running. Stop it, or use `--port 8001` |
 | `psql` shows `(END)` and seems stuck | It's a pager. Press `q`. Use `-P pager=off` to avoid it |
 | `sudo: command not found` in PowerShell | Linux commands go in Ubuntu. Type `wsl` first |

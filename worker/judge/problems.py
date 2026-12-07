@@ -1,37 +1,28 @@
-"""Problems live on disk for now: problems/<slug>/problem.json + tests/."""
+"""Problem folders on disk (problems/<slug>/), used by the CLI and for imports.
+
+The running system reads problems from the database; a folder can be
+imported with:  python3 -m judge.manage import-problem ../problems/aplusb
+"""
 from __future__ import annotations
 
 import json
 import re
-
-from . import config
+from pathlib import Path
 
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
 
-class ProblemNotFound(Exception):
-    pass
-
-
-def load_problem(slug: str) -> dict:
-    # The regex also blocks path tricks like "../../etc".
-    if not SLUG_RE.match(slug):
-        raise ProblemNotFound(slug)
-    path = config.PROBLEMS_DIR / slug / "problem.json"
-    if not path.is_file():
-        raise ProblemNotFound(slug)
-    cfg = json.loads(path.read_text())
-    cfg["slug"] = slug
-    cfg["tests_dir"] = config.PROBLEMS_DIR / slug / "tests"
-    return cfg
-
-
-def list_problems() -> list[dict]:
-    out = []
-    for d in sorted(config.PROBLEMS_DIR.iterdir()):
-        if (d / "problem.json").is_file() and SLUG_RE.match(d.name):
-            cfg = load_problem(d.name)
-            out.append({"slug": d.name, "title": cfg.get("title", d.name),
-                        "time_limit_ms": cfg["time_limit_ms"],
-                        "memory_limit_mb": cfg["memory_limit_mb"]})
-    return out
+def load_problem_folder(folder: Path) -> dict:
+    """Read problem.json (+ optional statement.md) from a problem folder."""
+    cfg = json.loads((folder / "problem.json").read_text())
+    statement = folder / "statement.md"
+    return {
+        "slug": cfg.get("slug", folder.name),
+        "title": cfg.get("title", folder.name),
+        "statement_md": statement.read_text() if statement.exists() else cfg.get("statement_md", ""),
+        "time_limit_ms": int(cfg["time_limit_ms"]),
+        "memory_limit_mb": int(cfg["memory_limit_mb"]),
+        "checker": cfg.get("checker", "token"),
+        "sample_count": int(cfg.get("sample_count", 1)),
+        "tests_dir": folder / "tests",
+    }
