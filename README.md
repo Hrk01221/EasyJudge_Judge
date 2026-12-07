@@ -92,3 +92,55 @@ problems/<slug>/tests/1.in, 1.ans, 2.in, 2.ans, ...
 ```
 
 `checker` is `token` (default, ignores whitespace) or `float` (1e-6 abs/rel error).
+
+---
+
+# Milestone 1: API + queue + workers
+
+```
+client ──POST /submissions──▶ FastAPI ──row──▶ PostgreSQL
+                                 └──id──▶ Redis stream ──▶ worker(s) ──▶ isolate
+client ◀──GET /submissions/{id}── FastAPI ◀── verdict saved by worker
+```
+
+The API never runs code. Workers pull ids from the Redis stream `judge:submissions`
+(consumer group `workers`), judge them, save the verdict, then ACK. A job whose
+worker died is reclaimed by another worker after 60 s of silence.
+
+## One-time setup (Ubuntu / WSL)
+
+```bash
+sudo apt install -y postgresql redis-server python3-venv
+sudo service postgresql start && sudo service redis-server start
+sudo -u postgres psql -c "CREATE USER oj WITH PASSWORD 'oj';"
+sudo -u postgres psql -c "CREATE DATABASE oj OWNER oj;"
+sudo -u postgres psql -c "CREATE DATABASE oj_test OWNER oj;"
+
+cd worker
+python3 -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+python3 -m judge.db          # creates the tables
+python3 -m pytest -q tests   # 18 tests
+```
+
+After a WSL restart, start the services again:
+`sudo service postgresql start && sudo service redis-server start`
+
+## Run (three terminals, each: `cd ~/oj/worker && source .venv/bin/activate`)
+
+```bash
+uvicorn judge.server:app --port 8000       # 1: API
+python3 -m judge.worker --box-id 0         # 2: worker (add more with --box-id 1, 2, ...)
+python3 submit.py ../problems/aplusb/solutions/ac.cpp aplusb   # 3: client
+```
+
+Browser: http://localhost:8000/docs. Health and queue stats: http://localhost:8000/health
+
+## Settings (environment variables)
+
+| Variable | Default |
+| --- | --- |
+| `OJ_DATABASE_URL` | `postgresql+psycopg://oj:oj@localhost/oj` |
+| `OJ_REDIS_URL` | `redis://localhost:6379/0` |
+| `OJ_SANDBOX` | `isolate-nocg` (`isolate` with cgroups, `local` = no isolation) |
+| `OJ_PROBLEMS_DIR` | `../problems` |

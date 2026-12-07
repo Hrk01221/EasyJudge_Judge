@@ -1,8 +1,24 @@
-"""End-to-end tests of the HTTP service with the local sandbox (needs g++)."""
-import os
+"""End-to-end: API -> Postgres + Redis -> worker -> verdict.
+
+Needs PostgreSQL (database oj_test) and Redis running; skipped otherwise.
+Uses the local sandbox, so it needs g++ but not isolate.
+"""
 from pathlib import Path
 
-os.environ.setdefault("OJ_SANDBOX", "local")
+import pytest
+
+from judge import jobs
+from judge.db import Base, Session, Submission, engine
+from judge.sandbox import LocalSandbox
+from judge.worker import reclaim, run_once
+
+try:
+    r = jobs.connect()
+    r.ping()
+    with engine.connect():
+        pass
+except Exception as e:  # pragma: no cover
+    pytest.skip(f"needs PostgreSQL + Redis: {e}", allow_module_level=True)
 
 from fastapi.testclient import TestClient  # noqa: E402
 
@@ -12,41 +28,82 @@ client = TestClient(app)
 SOL = Path(__file__).resolve().parents[2] / "problems" / "aplusb" / "solutions"
 
 
-def post(name: str, problem: str = "aplusb", **extra):
+@pytest.fixture(autouse=True)
+def clean_state():
+    Base.metadata.drop_all(engine)
+    Base.metadata.create_all(engine)
+    r.delete(jobs.STREAM)
+    jobs.ensure_group(r)
+    yield
+
+
+def submit(name: str, problem: str = "aplusb"):
     lang = "py" if name.endswith(".py") else "cpp"
-    return client.post("/judge", json={"problem": problem, "language": lang,
-                                       "source": (SOL / name).read_text(), **extra})
+    return client.post("/submissions", json={"problem": problem, "language": lang,
+                                             "source": (SOL / name).read_text()})
 
 
-def test_problem_list():
-    slugs = [p["slug"] for p in client.get("/problems").json()]
-    assert "aplusb" in slugs
+def work_all():
+    while run_once(r, "worker-test", LocalSandbox, block_ms=100):
+        pass
 
 
-def test_accepted_and_wrong():
-    r = post("ac.cpp")
-    assert r.status_code == 200 and r.json()["verdict"] == "AC"
-    assert len(r.json()["tests"]) == 4
-    assert post("wa.cpp").json()["verdict"] == "WA"
+def test_submit_is_queued_then_judged():
+    resp = submit("ac.cpp")
+    assert resp.status_code == 202
+    sid = resp.json()["id"]
+    assert resp.json()["status"] == "QUEUED" and resp.json()["verdict"] is None
+
+    work_all()
+    body = client.get(f"/submissions/{sid}").json()
+    assert body["status"] == "DONE" and body["verdict"] == "AC"
+    assert len(body["tests"]) == 4 and "long long" in body["source"]
 
 
-def test_compile_error_returns_compiler_output():
-    body = post("ce.cpp").json()
-    assert body["verdict"] == "CE" and "undefined_variable" in body["compile_output"]
+def test_several_verdicts_in_queue_order():
+    ids = {name: submit(name).json()["id"] for name in ["wa.cpp", "ce.cpp", "re.py", "ac.py"]}
+    work_all()
+    got = {name: client.get(f"/submissions/{i}").json()["verdict"] for name, i in ids.items()}
+    assert got == {"wa.cpp": "WA", "ce.cpp": "CE", "re.py": "RE", "ac.py": "AC"}
+    listing = client.get("/submissions").json()
+    assert [s["id"] for s in listing] == sorted(ids.values(), reverse=True)
+    assert "source" not in listing[0]
 
 
-def test_run_all_tests_keeps_going_after_failure():
-    body = post("wa.cpp", run_all_tests=True).json()
-    assert body["verdict"] == "WA" and len(body["tests"]) == 4
+def test_crashed_worker_job_is_reclaimed():
+    sid = submit("ac.cpp").json()["id"]
+    # A worker reads the job, then "dies" without judging or acking it.
+    r.xreadgroup(jobs.GROUP, "worker-dead", {jobs.STREAM: ">"}, count=1)
+    assert run_once(r, "worker-alive", LocalSandbox, block_ms=100) == 0  # nothing new
+    assert reclaim(r, "worker-alive", LocalSandbox, min_idle_ms=0) == 1
+    assert client.get(f"/submissions/{sid}").json()["verdict"] == "AC"
+    assert r.xpending(jobs.STREAM, jobs.GROUP)["pending"] == 0
 
 
-def test_rejects_unknown_problem_and_path_tricks():
-    assert post("ac.cpp", problem="nope").status_code == 404
-    assert post("ac.cpp", problem="../problems").status_code == 404
+def test_duplicate_message_is_not_judged_twice():
+    sid = submit("ac.cpp").json()["id"]
+    work_all()
+    jobs.enqueue(r, sid)        # same id queued again
+    work_all()
+    with Session() as s:
+        assert s.get(Submission, sid).attempts == 1
 
 
-def test_rejects_unknown_language_and_huge_source():
-    r = client.post("/judge", json={"problem": "aplusb", "language": "rust", "source": "x"})
-    assert r.status_code == 422
-    r = client.post("/judge", json={"problem": "aplusb", "language": "cpp", "source": "x" * 70000})
-    assert r.status_code == 413
+def test_gives_up_after_max_attempts():
+    sid = submit("ac.cpp").json()["id"]
+    with Session() as s:
+        s.get(Submission, sid).attempts = 3
+        s.commit()
+    work_all()
+    assert client.get(f"/submissions/{sid}").json()["verdict"] == "IE"
+
+
+def test_validation():
+    assert submit("ac.cpp", problem="nope").status_code == 404
+    assert submit("ac.cpp", problem="../problems").status_code == 404
+    assert client.post("/submissions", json={"problem": "aplusb", "language": "rust",
+                                             "source": "x"}).status_code == 422
+    assert client.post("/submissions", json={"problem": "aplusb", "language": "cpp",
+                                             "source": "x" * 70000}).status_code == 413
+    assert client.get("/submissions/999999").status_code == 404
+    assert r.xlen(jobs.STREAM) == 0   # nothing invalid reached the queue
